@@ -1,4 +1,3 @@
-import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -322,6 +321,7 @@ const DEV_BAR_TEMPLATE = `
 </script>
 `;
 
+const { default: express } = await import('express');
 const mock = new MockDongle();
 const app = express();
 app.set('trust proxy', true);
