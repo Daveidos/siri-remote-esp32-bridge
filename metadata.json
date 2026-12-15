@@ -1,0 +1,5 @@
+{
+  "name": "Siri Bridge",
+  "description": "Web interface for the Siri Remote ESP32-S3 USB HID Bridge with interactive button mapping, live remote simulation, and device settings.",
+  "requestFramePermissions": []
+}

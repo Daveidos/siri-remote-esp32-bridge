@@ -44,9 +44,14 @@ struct Config {
   uint16_t staleMs;              // Zeitfenster nach dem Verbinden, aus dem nur der letzte Tastendruck zählt (0 = aus)
   uint8_t setupMinutes;          // WLAN endet nach so vielen Minuten ohne Zugriff (0 = nie, dauerhaft an)
   uint8_t siriSetup;             // Siri 5 s halten schaltet das WLAN um
+  uint8_t wifiBoot;              // 0 = WLAN beim Start aus (Stromsparmodus), 1 = beim Start einschalten
+  uint8_t touchSwipe;            // 0 = aus, 1 = Wischen auf Touchpad als Pfeiltasten
+  uint8_t swipeSens;             // Empfindlichkeit fürs Wischen (1…5)
+  uint8_t touchRing;             // 0 = aus, 1 = Links/Rechts-Pfeile, 2 = Vorspulen/Zurückspulen
+  uint8_t ringSens;              // Empfindlichkeit für den äußeren Touch-Ring (1…5)
 };
 
-static const uint8_t CONFIG_VERSION = 2;
+static const uint8_t CONFIG_VERSION = 4;
 
 // Häufig gebrauchte Aktionen, als HID-Usages (unabhängig vom Tastaturlayout der Firmware).
 static const Action A_NONE = {ACTION_NONE, 0, 0};
@@ -55,10 +60,11 @@ static const Action A_ENTER = {ACTION_KEY, 0, 0x28}, A_BACKSPACE = {ACTION_KEY, 
 static const Action A_KEY_C = {ACTION_KEY, 0, 0x06}, A_KEY_S = {ACTION_KEY, 0, 0x16}, A_KEY_MENU = {ACTION_KEY, 0, 0x65};
 static const Action A_VOL_UP = {ACTION_CONSUMER, 0, 0xE9}, A_VOL_DOWN = {ACTION_CONSUMER, 0, 0xEA}, A_MUTE = {ACTION_CONSUMER, 0, 0xE2};
 static const Action A_PLAY_PAUSE = {ACTION_CONSUMER, 0, 0xCD}, A_AC_HOME = {ACTION_CONSUMER, 0, 0x223}, A_AC_BACK = {ACTION_CONSUMER, 0, 0x224};
+static const Action A_POWER = {ACTION_CONSUMER, 0, 0x30}, A_VOICE = {ACTION_CONSUMER, 0, 0xCF};
 // „Menu Pick“: die OK-Taste einer Fernbedienung. Android macht daraus DPAD_CENTER; anders als Enter öffnet sie
 // in einem Suchfeld die Bildschirmtastatur.
 static const Action A_OK = {ACTION_CONSUMER, 0, 0x41};
-// „AC Search“: öffnet in Android-Apps die Suche (z. B. YouTube). Vorgabe für die Siri-Taste.
+// „AC Search“: öffnet in Android-Apps die Suche (z. B. YouTube).
 static const Action A_SEARCH = {ACTION_CONSUMER, 0, 0x221};
 
 // Die mitgelieferten Profile. Reihenfolge der Aktionen wie BUTTON_NAMES:
@@ -73,12 +79,12 @@ static Profile builtinProfile(uint8_t index) {
     // Kodis eigene Tastaturbelegung: Backspace = zurück, C = Kontextmenü, Leertaste = Play/Pause, S = Shutdown-Menü.
     {"Kodi (CoreELEC)",
      {A_KEY_C, A_VOL_UP, A_VOL_DOWN, A_ENTER, A_KEY_S, A_NONE, A_BACKSPACE, A_MUTE, A_SPACE, A_UP, A_RIGHT, A_DOWN, A_LEFT}},
-    // Android-Oberfläche: Home/TV führt zum Startbildschirm. Ungetestet.
+    // Android TV / slimBOXtv / Fire TV: Home, OK (DPAD_CENTER), Power (Standby/Wecken), Siri (Sprachassistent).
     {"Android / Fire TV",
-     {A_AC_HOME, A_VOL_UP, A_VOL_DOWN, A_OK, A_NONE, A_SEARCH, A_AC_BACK, A_MUTE, A_PLAY_PAUSE, A_UP, A_RIGHT, A_DOWN, A_LEFT}},
-    // Freier Platz zum Ausprobieren, anfangs eine Kopie von „Universal“.
+     {A_AC_HOME, A_VOL_UP, A_VOL_DOWN, A_OK, A_POWER, A_VOICE, A_AC_BACK, A_MUTE, A_PLAY_PAUSE, A_UP, A_RIGHT, A_DOWN, A_LEFT}},
+    // Freier Platz zum Ausprobieren, anfangs eine Kopie von „Android / Fire TV“.
     {"Custom",
-     {A_KEY_MENU, A_VOL_UP, A_VOL_DOWN, A_OK, A_KEY_S, A_SEARCH, A_AC_BACK, A_MUTE, A_PLAY_PAUSE, A_UP, A_RIGHT, A_DOWN, A_LEFT}},
+     {A_AC_HOME, A_VOL_UP, A_VOL_DOWN, A_OK, A_POWER, A_VOICE, A_AC_BACK, A_MUTE, A_PLAY_PAUSE, A_UP, A_RIGHT, A_DOWN, A_LEFT}},
   };
   return BUILTIN[index < PROFILE_COUNT ? index : 0];
 }
@@ -86,18 +92,23 @@ static Profile builtinProfile(uint8_t index) {
 static Config defaultConfig() {
   Config c = {};
   c.version = CONFIG_VERSION;
-  c.active = 0;
+  c.active = 2;  // Android / Fire TV (slimBOXtv) ab Werk aktiv
   for (uint8_t i = 0; i < PROFILE_COUNT; i++) c.profiles[i] = builtinProfile(i);
-  // ESP32-S3 Super Mini: RGB-LED (WS2812) an GPIO48
-  c.ledType = LED_WS2812;
+  // LILYGO T-Dongle S3: LED, Display und WLAN ab Werk deaktiviert (Stromsparmodus)
+  c.ledType = LED_NONE;
   c.ledPin = 48;
   c.ledInvert = 0;
   c.ledBrightness = 24;
   c.ledDarkWhenConnected = 0;
   c.connInterval = 12;
-  c.staleMs = 300;  // von nachgelieferten Tastendrücken nur den letzten durchlassen
-  c.setupMinutes = 0;  // WLAN ab Werk dauerhaft an
+  c.staleMs = 300;     // von nachgelieferten Tastendrücken nur den letzten durchlassen
+  c.setupMinutes = 5;  // Nach manuellem Einschalten nach 5 min ohne Zugriff wieder aus
   c.siriSetup = 1;
+  c.wifiBoot = 0;      // WLAN beim Start aus; bei Bedarf über BOOT oder Siri (5 s) einschalten
+  c.touchSwipe = 1;    // Touchpad-Wischen als Pfeiltasten
+  c.swipeSens = 3;     // mittlere Empfindlichkeit
+  c.touchRing = 1;     // äußerer Ring: Links/Rechts-Spulen
+  c.ringSens = 3;      // mittlere Empfindlichkeit
   return c;
 }
 
@@ -137,6 +148,11 @@ static void sanitizeConfig(Config &c) {
   c.connInterval = constrain(c.connInterval, 6, 12);
   if (c.staleMs > 5000) c.staleMs = 5000;
   if (c.setupMinutes > 60) c.setupMinutes = 60;
+  c.wifiBoot = c.wifiBoot ? 1 : 0;
+  if (c.touchSwipe > 1) c.touchSwipe = 1;
+  c.swipeSens = constrain(c.swipeSens, 1, 5);
+  if (c.touchRing > 2) c.touchRing = 1;
+  c.ringSens = constrain(c.ringSens, 1, 5);
 }
 
 // Einstellungen aus älteren Firmware-Versionen (anderes Format) werden nicht übernommen, sondern durch
@@ -189,6 +205,9 @@ static String configJson(const Config &c) {
   for (uint8_t i = 0; i < PROFILE_COUNT; i++) s += String(i ? "," : "") + profileJson(c.profiles[i]);
   s += "],\"ledType\":" + String(c.ledType) + ",\"ledPin\":" + c.ledPin + ",\"ledInv\":" + c.ledInvert +
        ",\"ledBri\":" + c.ledBrightness + ",\"ledDark\":" + c.ledDarkWhenConnected + ",\"itv\":" + c.connInterval +
-       ",\"stale\":" + c.staleMs + ",\"mins\":" + c.setupMinutes + ",\"siri\":" + c.siriSetup + "}";
+       ",\"stale\":" + c.staleMs + ",\"mins\":" + c.setupMinutes + ",\"siri\":" + c.siriSetup +
+       ",\"wifiBoot\":" + c.wifiBoot +
+       ",\"touchSwipe\":" + c.touchSwipe + ",\"swipeSens\":" + c.swipeSens +
+       ",\"touchRing\":" + c.touchRing + ",\"ringSens\":" + c.ringSens + "}";
   return s;
 }

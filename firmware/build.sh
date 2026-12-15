@@ -10,9 +10,16 @@ set -euo pipefail
 SKETCH=${1:?Aufruf: firmware/build.sh <sketch> [upload]}
 DIR=$(cd "$(dirname "$0")" && pwd)
 
-# 4 MB Embedded Flash, 2 MB Embedded PSRAM (quad), nativer USB-Port als TinyUSB-Gerät (HID + CDC),
-# zwei App-Slots für OTA.
-FQBN="esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=enabled"
+# Standard-Zielboard: LILYGO T-Dongle S3 (16 MB Flash, kein PSRAM, nativer USB-Port als TinyUSB-Gerät).
+# Für ESP32-S3 Super Mini: BOARD=super-mini firmware/build.sh siri_bridge
+BOARD=${BOARD:-lilygo-t-dongle-s3}
+if [ "$BOARD" = "super-mini" ]; then
+  FQBN="esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=enabled"
+  BOARD_FLAGS="-DBOARD_SUPER_MINI"
+else
+  FQBN="esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,PSRAM=disabled"
+  BOARD_FLAGS="-DBOARD_LILYGO_T_DONGLE_S3"
+fi
 
 VERSION=$(git -C "$DIR" describe --tags --always --dirty 2>/dev/null || echo dev)
 BUILD="$DIR/build/$SKETCH"
@@ -22,11 +29,11 @@ mkdir -p "$BUILD" "$DIST"
 # Weboberfläche: web/index.html und web/lang/*.json sind die Quelle, daraus entsteht der Header mit der Seite
 # als String. Passen die Sprachdateien nicht zueinander, bricht der Bau ab.
 if [ -f "$DIR/$SKETCH/web/index.html" ]; then
-  python3 "$DIR/../tools/web_bundle.py" "$DIR/$SKETCH/web/index.html" "$DIR/$SKETCH/web_ui.h"
+  node "$DIR/../server.js" --bundle "$DIR/$SKETCH/web/index.html" "$DIR/$SKETCH/web_ui.h"
 fi
 
 arduino-cli compile --fqbn "$FQBN" --build-path "$BUILD" \
-  --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\" ${EXTRA_FLAGS:-}" "$DIR/$SKETCH"
+  --build-property "compiler.cpp.extra_flags=-DFW_VERSION=\"$VERSION\" $BOARD_FLAGS ${EXTRA_FLAGS:-}" "$DIR/$SKETCH"
 
 cp "$BUILD/$SKETCH.ino.merged.bin" "$DIST/$SKETCH-$VERSION-merged.bin"
 cp "$BUILD/$SKETCH.ino.bin" "$DIST/$SKETCH-$VERSION-ota.bin"

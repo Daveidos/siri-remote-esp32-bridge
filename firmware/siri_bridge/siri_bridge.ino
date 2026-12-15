@@ -15,6 +15,7 @@
 // Status-LED: schnelles Blinken = kein Bond; Aufblitzen alle 2 s = gekoppelt, nicht verbunden;
 // Dauerlicht = verbunden; langsames Blinken (violett) = eigener Hotspot offen; Flackern (weiß) = Update.
 
+#include <math.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <NimBLEDevice.h>
@@ -22,6 +23,7 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
 #include <USB.h>
+#include <USBHID.h>
 #include <USBHIDConsumerControl.h>
 #include <USBHIDKeyboard.h>
 #include <Update.h>
@@ -37,13 +39,25 @@
 #endif
 
 static const uint8_t BOOT_BUTTON = 0;
+#ifndef BOARD_SUPER_MINI
+// LILYGO T-Dongle S3: ST7735-Display-Hintergrundbeleuchtung (GPIO 38, aktiv LOW -> HIGH = aus),
+// APA102-LED-Pins (GPIO 39/40 -> bei deaktivierter LED auf LOW, damit nichts schwebt).
+static const int8_t TFT_BL_PIN = 38;
+static const int8_t APA102_CLK_PIN = 39;
+static const int8_t APA102_DATA_PIN = 40;
+#else
+static const int8_t TFT_BL_PIN = -1;
+static const int8_t APA102_CLK_PIN = -1;
+static const int8_t APA102_DATA_PIN = -1;
+#endif
 static const int PAIRING_MIN_RSSI = -55;      // unbekannte Remote nur koppeln, wenn sie direkt daneben liegt
 static const uint32_t RETRY_DELAY_MS = 3000;  // Pause nach einem Fehlversuch, schont den Akku der Remote
 static const uint32_t SIRI_HOLD_MS = 5000;
 
-// Apple-Manufacturer-Data der Remote: 4C 00 | 07 0D 02 15 03 02 | <Identity-Adresse, 6 Byte> | …
-static const uint8_t FINGERPRINT[] = {0x4C, 0x00, 0x07, 0x0D, 0x02, 0x15, 0x03, 0x02};
-static const size_t IDENTITY_OFFSET = sizeof(FINGERPRINT);
+// Apple-Manufacturer-Data der Siri Remote (2. & 3. Gen): 4C 00 | 07 0D 02 | <PID, 2 Byte> | 02 | <Identity-Adresse, 6 Byte> | …
+static const uint8_t APPLE_REMOTE_PREFIX[] = {0x4C, 0x00, 0x07, 0x0D, 0x02};
+static const size_t IDENTITY_OFFSET = 8;
+static const uint16_t APPEARANCE_REMOTE = 0x03C0;
 
 static const NimBLEUUID HID_SERVICE((uint16_t)0x1812);
 static const NimBLEUUID REPORT_CHAR((uint16_t)0x2A4D);
@@ -52,7 +66,11 @@ static const NimBLEUUID BATTERY_SERVICE((uint16_t)0x180F);
 static const NimBLEUUID BATTERY_LEVEL((uint16_t)0x2A19);
 static const NimBLEUUID POWER_STATE((uint16_t)0x2A1A);  // 0xAB lädt, 0xAF entlädt, 0xBB eingesteckt (laut Quellen)
 static const uint8_t BUTTON_REPORT_ID = 0xFB;
+static const uint8_t TOUCH_REPORT_ID = 0xFC;
+static const uint8_t MAGIC_FEATURE_REPORT_ID = 0xF0;
 static const uint8_t REPORT_TYPE_INPUT = 1;
+static const uint8_t REPORT_TYPE_OUTPUT = 2;
+static const uint8_t REPORT_TYPE_FEATURE = 3;
 
 // Die Remote verlangt per PPCP 7,5–15 ms, Latency 80, Timeout 6 s; mit anderen Werten reißt die
 // Verbindung ab, sobald sie zwischen Tastendrücken schläft. Das Intervall ist einstellbar (cfg.connInterval).
@@ -66,15 +84,64 @@ struct ButtonEvent {
   uint32_t micros;
 };
 
+struct TouchEvent {
+  int16_t x;
+  int16_t y;
+  uint8_t state;
+  uint32_t micros;
+};
+
 enum WifiState : uint8_t { WIFI_IDLE, WIFI_JOINING, WIFI_STATION, WIFI_ACCESS_POINT };
+
+static const uint8_t USB_BATTERY_REPORT_ID = 0x10;
+// HID-Deskriptor für den Akkustand (Usage Page 0x06 Generic Device Controls, Usage 0x20 Battery Strength).
+// Der Linux-Kernel (hid-input) legt dafür automatisch /sys/class/power_supply/hid-*-battery an,
+// sodass Android-Widgets den Akkustand der Siri Remote anzeigen können.
+static const uint8_t BATTERY_REPORT_DESC[] = {
+  0x05, 0x0C,                    // Usage Page (Consumer)
+  0x09, 0x01,                    // Usage (Consumer Control)
+  0xA1, 0x01,                    // Collection (Application)
+  0x85, USB_BATTERY_REPORT_ID,   //   Report ID (0x10)
+  0x05, 0x06,                    //   Usage Page (Generic Device Controls)
+  0x09, 0x20,                    //   Usage (Battery Strength)
+  0x15, 0x00,                    //   Logical Minimum (0)
+  0x25, 0x64,                    //   Logical Maximum (100)
+  0x75, 0x08,                    //   Report Size (8)
+  0x95, 0x01,                    //   Report Count (1)
+  0x81, 0x02,                    //   Input (Data, Var, Abs)
+  0xC0                           // End Collection
+};
+
+class BatteryHIDDevice : public USBHIDDevice {
+  USBHID hid;
+public:
+  BatteryHIDDevice() {
+    static bool registered = false;
+    if (!registered) {
+      registered = true;
+      hid.addDevice(this, sizeof(BATTERY_REPORT_DESC));
+    }
+  }
+  void begin() { hid.begin(); }
+  bool send(uint8_t percent) {
+    if (!hid.ready()) return false;
+    return hid.SendReport(USB_BATTERY_REPORT_ID, &percent, 1, 20);
+  }
+  uint16_t _onGetDescriptor(uint8_t *buffer) override {
+    memcpy(buffer, BATTERY_REPORT_DESC, sizeof(BATTERY_REPORT_DESC));
+    return sizeof(BATTERY_REPORT_DESC);
+  }
+};
 
 USBHIDKeyboard keyboard;
 USBHIDConsumerControl consumer;
+BatteryHIDDevice batteryHid;
 WebServer server(80);
 DNSServer dns;  // nur im eigenen Netz: beantwortet jede Anfrage mit der eigenen Adresse (Captive Portal)
 
 static Config cfg;
 static QueueHandle_t buttonQueue;
+static QueueHandle_t touchQueue;
 static NimBLEClient *client = nullptr;
 static const NimBLEAdvertisedDevice *candidate = nullptr;
 static volatile bool connectPending = false;
@@ -95,6 +162,9 @@ static int lastKey = -1;
 static uint32_t lastKeyAt = 0;
 static volatile int batteryPercent = -1;  // -1 = unbekannt
 static volatile int powerState = -1;
+static volatile bool batteryDirty = false;
+static int lastSentBatt = -1;
+static uint32_t lastBattUsbAt = 0;
 static uint32_t pressSeq = 0;  // zählt Tastendrücke, damit die Weboberfläche auch sehr kurze Drücke bemerkt
 
 static WifiState wifiState = WIFI_IDLE;
@@ -116,6 +186,23 @@ static bool setupActive() { return wifiState != WIFI_IDLE; }
 
 // ---------------------------------------------------------------------------------------------------
 // Status-LED
+
+static void configureIdlePins() {
+  if (TFT_BL_PIN >= 0) {
+    pinMode(TFT_BL_PIN, OUTPUT);
+    digitalWrite(TFT_BL_PIN, HIGH);  // T-Dongle-S3-Display sicher abschalten
+  }
+  if (cfg.ledType == LED_NONE) {
+    if (APA102_CLK_PIN >= 0) {
+      pinMode(APA102_CLK_PIN, OUTPUT);
+      digitalWrite(APA102_CLK_PIN, LOW);
+    }
+    if (APA102_DATA_PIN >= 0) {
+      pinMode(APA102_DATA_PIN, OUTPUT);
+      digitalWrite(APA102_DATA_PIN, LOW);
+    }
+  }
+}
 
 static void ledWrite(bool on, uint8_t r, uint8_t g, uint8_t b) {
   if (cfg.ledType == LED_WS2812) {
@@ -178,7 +265,14 @@ static void updateLed(bool force = false) {
 // BLE
 
 // Identity-Adresse aus dem Advertising (dort in Leserichtung, NimBLE speichert sie umgekehrt).
+static bool hasAppleRemoteIdentity(const std::string &mfg) {
+  return mfg.size() >= IDENTITY_OFFSET + 6 &&
+         memcmp(mfg.data(), APPLE_REMOTE_PREFIX, sizeof(APPLE_REMOTE_PREFIX)) == 0 &&
+         (uint8_t)mfg[7] == 0x02;
+}
+
 static bool identityMatchesBond(const std::string &mfg) {
+  if (!hasAppleRemoteIdentity(mfg)) return false;
   NimBLEAddress bonded = NimBLEDevice::getBondedAddress(0);
   const uint8_t *val = bonded.getVal();
   for (int i = 0; i < 6; i++) {
@@ -198,10 +292,13 @@ class ScanCallbacks : public NimBLEScanCallbacks {
     bool known = bonded && memcmp(dev->getAddress().getVal(), NimBLEDevice::getBondedAddress(0).getVal(), 6) == 0;
 
     if (!known) {
-      // Fingerprint-Advertising: so meldet sie sich im Pairing-Modus und direkt nach einem Verbindungsabbruch.
+      // Fingerprint-Advertising (2. & 3. Gen): im Pairing-Modus und direkt nach einem Verbindungsabbruch.
       if (!dev->isAdvertisingService(HID_SERVICE)) return;
       std::string mfg = dev->getManufacturerData();
-      if (mfg.size() < IDENTITY_OFFSET + 6 || memcmp(mfg.data(), FINGERPRINT, sizeof(FINGERPRINT)) != 0) return;
+      bool appleRemote = hasAppleRemoteIdentity(mfg);
+      bool appleHidRemote = !bonded && mfg.size() >= 2 && (uint8_t)mfg[0] == 0x4C && (uint8_t)mfg[1] == 0x00 &&
+                            dev->haveAppearance() && dev->getAppearance() == APPEARANCE_REMOTE;
+      if (!appleRemote && !appleHidRemote) return;
       if (bonded && !identityMatchesBond(mfg)) return;  // fremde Siri Remote
     }
     advSeen = advSeen + 1;
@@ -236,8 +333,21 @@ static void onButtonReport(NimBLERemoteCharacteristic *, uint8_t *data, size_t l
   xQueueSend(buttonQueue, &ev, 0);
 }
 
+static void onTouchReport(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
+  if (len < 11) return;
+  int16_t rawX = (int16_t)(data[4] | ((data[5] & 0x0F) << 8));
+  if (rawX & 0x0800) rawX -= 4096;
+  int16_t rawY = (int16_t)((data[5] >> 4) | (data[6] << 4));
+  if (rawY & 0x0800) rawY -= 4096;
+  TouchEvent ev = {rawX, rawY, (uint8_t)(data[10] & 0x07), (uint32_t)micros()};
+  xQueueSend(touchQueue, &ev, 0);
+}
+
 static void onBatteryLevel(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
-  if (len >= 1) batteryPercent = data[0];
+  if (len >= 1) {
+    batteryPercent = data[0];
+    batteryDirty = true;
+  }
 }
 
 static void onPowerState(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
@@ -259,7 +369,25 @@ static void readBattery() {
     }
     if (chr->canNotify()) chr->subscribe(true, item.callback);
   }
+  if (batteryPercent >= 0) batteryDirty = true;
   Serial.printf("[ble] Akku der Remote: %d %%, Power-Status 0x%02x\n", (int)batteryPercent, (unsigned)(powerState & 0xFF));
+}
+
+// Akkustand über USB-HID an Android/Linux melden, damit Widgets den Batteriestand anzeigen können.
+static void serviceBatteryHid() {
+  int raw = batteryPercent;
+  if (raw < 0 || millis() < 2500) return;
+  uint8_t pct = (uint8_t)constrain(raw, 0, 100);
+  uint32_t now = millis();
+  if (!batteryDirty && lastSentBatt == pct && (!linkUp || now - lastBattUsbAt < 60000UL)) return;
+  if (batteryHid.send(pct)) {
+    batteryDirty = false;
+    lastBattUsbAt = now;
+    if (lastSentBatt != pct) {
+      lastSentBatt = pct;
+      Serial.printf("[usb] Akku der Remote gemeldet: %u %%\n", (unsigned)pct);
+    }
+  }
 }
 
 static void startScan() {
@@ -275,28 +403,52 @@ static void startScan() {
   Serial.printf("[scan] gestartet (%s)\n", isBonded() ? "warte auf gebondete Remote" : "kein Bond: warte auf Remote im Pairing-Modus");
 }
 
-// Sucht den Button-Report über den Report-Reference-Descriptor (alle Reports teilen UUID 0x2A4D).
-static bool subscribeButtons() {
+// Sucht HID-Reports (0xFB Tasten, 0xFC Touchpad) über den Report-Reference-Descriptor (UUID 0x2908).
+// Sendet optional die Aktivierungs-Writes (0xF0 0x00 / 0xAF), falls die 2.-Gen-Firmware sie erwartet.
+static bool subscribeHidReports() {
   NimBLERemoteService *hid = client->getService(HID_SERVICE);
   if (!hid) {
     Serial.println("[ble] HID-Service nicht gefunden");
     return false;
   }
+  bool btnOk = false;
+  bool touchOk = false;
   for (NimBLERemoteCharacteristic *chr : hid->getCharacteristics(true)) {
-    if (chr->getUUID() != REPORT_CHAR || !chr->canNotify()) continue;
+    if (chr->getUUID() != REPORT_CHAR) continue;
     NimBLERemoteDescriptor *ref = chr->getDescriptor(REPORT_REFERENCE);
     if (!ref) continue;
     NimBLEAttValue value = ref->readValue();
-    if (value.size() != 2 || value[0] != BUTTON_REPORT_ID || value[1] != REPORT_TYPE_INPUT) continue;
-    if (!chr->subscribe(true, onButtonReport)) {
-      Serial.println("[ble] Abonnieren des Button-Reports fehlgeschlagen");
-      return false;
+    if (value.size() != 2) continue;
+    uint8_t reportId = value[0], reportType = value[1];
+    if (reportType == REPORT_TYPE_INPUT && chr->canNotify()) {
+      if (reportId == BUTTON_REPORT_ID) {
+        if (chr->subscribe(true, onButtonReport)) {
+          btnOk = true;
+          Serial.printf("[ble] Button-Report 0xFB abonniert (Handle 0x%04x)\n", chr->getHandle());
+        } else {
+          Serial.println("[ble] Abonnieren des Button-Reports fehlgeschlagen");
+        }
+      } else if (reportId == TOUCH_REPORT_ID) {
+        if (chr->subscribe(true, onTouchReport)) {
+          touchOk = true;
+          Serial.printf("[ble] Touch-Report 0xFC abonniert (Handle 0x%04x)\n", chr->getHandle());
+        } else {
+          Serial.println("[ble] Abonnieren des Touch-Reports fehlgeschlagen");
+        }
+      }
+    } else if (reportType == REPORT_TYPE_OUTPUT && (chr->canWrite() || chr->canWriteNoResponse())) {
+      uint8_t unlock = 0xAF;
+      chr->writeValue(&unlock, 1, chr->canWrite());
+      Serial.printf("[ble] Output-Report 0x%02x mit 0xAF freigeschaltet\n", reportId);
+    } else if (reportType == REPORT_TYPE_FEATURE && reportId == MAGIC_FEATURE_REPORT_ID && chr->canWrite()) {
+      uint8_t magic[2] = {0xF0, 0x00};
+      chr->writeValue(magic, sizeof(magic), true);
+      Serial.println("[ble] Feature-Report 0xF0 mit 0xF0 0x00 initialisiert");
     }
-    Serial.printf("[ble] Button-Report 0xFB abonniert (Handle 0x%04x)\n", chr->getHandle());
-    return true;
   }
-  Serial.println("[ble] Button-Report 0xFB nicht gefunden");
-  return false;
+  if (!btnOk) Serial.println("[ble] Button-Report 0xFB nicht gefunden");
+  if (!touchOk) Serial.println("[ble] Hinweis: Touch-Report 0xFC nicht abonniert");
+  return btnOk;
 }
 
 static void connectToCandidate() {
@@ -316,7 +468,7 @@ static void connectToCandidate() {
     Serial.printf("[ble] Verbindungsaufbau fehlgeschlagen (rc=%d)\n", client->getLastError());
   }
   uint32_t tSecured = millis();
-  if (ok) ok = subscribeButtons();
+  if (ok) ok = subscribeHidReports();
 
   if (ok) {
     readyAt = millis();
@@ -349,7 +501,68 @@ static void unpair() {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Tasten → USB-HID
+// Tasten + Touchpad/Ring → USB-HID
+
+struct PendingTap {
+  uint8_t type;
+  uint16_t code;
+};
+
+static const size_t TAP_QUEUE_SIZE = 16;
+static PendingTap tapRing[TAP_QUEUE_SIZE];
+static size_t tapHead = 0, tapTail = 0;
+static bool tapActive = false;
+static PendingTap tapHeld = {0, 0};
+static uint32_t tapReleaseAt = 0, tapNextAt = 0;
+
+// Touchpad- und Touch-Ring-Zustand (Mitte aus docs/PROTOCOL.md: ca. (-300, -355), Radius ~640)
+static const float PAD_CENTER_X = -300.0f;
+static const float PAD_CENTER_Y = -355.0f;
+static const float RING_MIN_RADIUS = 330.0f;
+static const float RING_HYST_RADIUS = 270.0f;
+static const float JOG_ENGAGE_RAD = 0.38f;  // ~22° tangentiale Bewegung startet Jog-Modus
+static const uint16_t CLICKPAD_MASK = 0x1E08;  // Click (Bit 3) + Ring oben/rechts/unten/links (Bits 9..12)
+
+static bool touchActive = false;
+static bool jogLocked = false;
+static int16_t anchorX = 0, anchorY = 0;
+static float startR = 0.0f, prevTheta = 0.0f, jogRawAngle = 0.0f, jogAccum = 0.0f;
+static uint32_t lastSwipeAt = 0, lastJogAt = 0;
+
+static void resetTouchState() {
+  touchActive = false;
+  jogLocked = false;
+  jogRawAngle = 0.0f;
+  jogAccum = 0.0f;
+}
+
+static void enqueueTap(uint8_t type, uint16_t code) {
+  size_t next = (tapHead + 1) % TAP_QUEUE_SIZE;
+  if (next == tapTail) return;  // Puffer voll
+  tapRing[tapHead] = {type, code};
+  tapHead = next;
+}
+
+static void serviceTaps() {
+  uint32_t now = millis();
+  if (tapActive) {
+    if ((int32_t)(now - tapReleaseAt) >= 0) {
+      if (tapHeld.type == ACTION_KEY) keyboard.releaseRaw((uint8_t)tapHeld.code);
+      else if (tapHeld.type == ACTION_CONSUMER) consumer.release();
+      tapActive = false;
+      tapNextAt = now + 18;
+    }
+    return;
+  }
+  if (tapHead != tapTail && (int32_t)(now - tapNextAt) >= 0) {
+    tapHeld = tapRing[tapTail];
+    tapTail = (tapTail + 1) % TAP_QUEUE_SIZE;
+    if (tapHeld.type == ACTION_KEY) keyboard.pressRaw((uint8_t)tapHeld.code);
+    else if (tapHeld.type == ACTION_CONSUMER) consumer.press(tapHeld.code);
+    tapActive = true;
+    tapReleaseAt = now + 26;
+  }
+}
 
 static void sendAction(const Action &a, bool down) {
   if (a.type == ACTION_KEY) {
@@ -366,6 +579,95 @@ static void sendAction(const Action &a, bool down) {
   }
 }
 
+static void processTouchEvent(const TouchEvent &ev) {
+  if (staleOpen) return;
+  // Solange das Clickpad oder der Ring physisch gedrückt wird, keine Wisch-/Jog-Gesten auslösen.
+  if (currentMask & CLICKPAD_MASK) {
+    resetTouchState();
+    return;
+  }
+  if (ev.state == 0 || ev.state >= 5) {
+    resetTouchState();
+    return;
+  }
+  if (ev.state != 3 && ev.state != 4) return;
+  if (cfg.touchSwipe == 0 && cfg.touchRing == 0) return;
+
+  float dxC = (float)ev.x - PAD_CENTER_X;
+  float dyC = (float)ev.y - PAD_CENTER_Y;
+  float r = hypotf(dxC, dyC);
+  float theta = atan2f(dyC, dxC);
+
+  if (!touchActive) {
+    touchActive = true;
+    jogLocked = false;
+    anchorX = ev.x;
+    anchorY = ev.y;
+    startR = r;
+    prevTheta = theta;
+    jogRawAngle = 0.0f;
+    jogAccum = 0.0f;
+    return;
+  }
+
+  // Äußerer Touch-Ring: Winkeländerung verfolgen (Y zeigt nach oben -> Uhrzeigersinn ist negatives dTheta).
+  if (cfg.touchRing > 0 && (jogLocked || (startR >= RING_MIN_RADIUS && r >= RING_HYST_RADIUS))) {
+    float dTheta = theta - prevTheta;
+    if (dTheta > (float)M_PI) dTheta -= 2.0f * (float)M_PI;
+    else if (dTheta < -(float)M_PI) dTheta += 2.0f * (float)M_PI;
+    prevTheta = theta;
+    jogRawAngle += dTheta;
+
+    if (!jogLocked && fabsf(jogRawAngle) >= JOG_ENGAGE_RAD) {
+      jogLocked = true;
+      jogAccum = jogRawAngle;
+      anchorX = ev.x;
+      anchorY = ev.y;
+    }
+
+    if (jogLocked) {
+      static const float RING_STEP_DEG[5] = {42.0f, 32.0f, 24.0f, 18.0f, 13.0f};
+      float stepRad = RING_STEP_DEG[constrain(cfg.ringSens, 1, 5) - 1] * ((float)M_PI / 180.0f);
+      uint32_t now = millis();
+      while (fabsf(jogAccum) >= stepRad) {
+        bool clockwise = jogAccum < 0.0f;
+        jogAccum += clockwise ? stepRad : -stepRad;
+        if (now - lastJogAt >= 45) {
+          if (cfg.touchRing == 1) {
+            enqueueTap(ACTION_KEY, clockwise ? 0x4F : 0x50);       // Pfeil rechts / links
+          } else {
+            enqueueTap(ACTION_CONSUMER, clockwise ? 0xB3 : 0xB4);  // Vorspulen / Zurückspulen
+          }
+          lastJogAt = now;
+        }
+      }
+      return;
+    }
+  } else {
+    prevTheta = theta;
+  }
+
+  // Zentrales Touchpad: gerichtete Wischgesten als Pfeiltasten (Y nach oben positiv).
+  if (cfg.touchSwipe == 1) {
+    static const float SWIPE_THRESH[5] = {360.0f, 290.0f, 220.0f, 165.0f, 120.0f};
+    float thresh = SWIPE_THRESH[constrain(cfg.swipeSens, 1, 5) - 1];
+    float dx = (float)(ev.x - anchorX);
+    float dy = (float)(ev.y - anchorY);
+    if (hypotf(dx, dy) >= thresh) {
+      uint32_t now = millis();
+      if (now - lastSwipeAt >= 110) {
+        uint16_t keyCode;
+        if (fabsf(dx) >= fabsf(dy)) keyCode = dx > 0.0f ? 0x4F : 0x50;  // Rechts / Links
+        else keyCode = dy > 0.0f ? 0x52 : 0x51;                         // Hoch / Runter
+        enqueueTap(ACTION_KEY, keyCode);
+        lastSwipeAt = now;
+      }
+      anchorX = ev.x;
+      anchorY = ev.y;
+    }
+  }
+}
+
 static void applyMask(const ButtonEvent &ev) {
   // Altlasten-Filter: Die Remote liefert beim Verbinden nach, was während der Trennung gedrückt wurde – auch
   // den Druck, mit dem sie gerade geweckt wurde. Im Zeitfenster nach dem Verbinden wird deshalb nichts
@@ -377,6 +679,7 @@ static void applyMask(const ButtonEvent &ev) {
     staleCount++;
     return;
   }
+  if (ev.mask & CLICKPAD_MASK) resetTouchState();
   uint16_t changed = ev.mask ^ currentMask;
   for (uint8_t i = 0; i < BUTTON_COUNT; i++) {
     uint16_t bit = 1 << i;
@@ -398,6 +701,8 @@ static void applyMask(const ButtonEvent &ev) {
 // Taste noch gedrückt, wird sie jetzt gedrückt (losgelassen wird sie später ganz normal), sonst kurz getippt.
 static void flushStale() {
   staleOpen = false;
+  xQueueReset(touchQueue);
+  resetTouchState();
   if (staleLast < 0) return;
   uint16_t bit = 1 << staleLast;
   Serial.printf("[key] %u nachgelieferte Meldungen, davon gilt: %s%s\n", (unsigned)staleCount, BUTTON_NAMES[staleLast],
@@ -413,11 +718,15 @@ static void flushStale() {
 
 static void releaseEverything() {
   staleOpen = false;
+  tapHead = tapTail = 0;
+  tapActive = false;
+  resetTouchState();
   keyboard.releaseAll();
   consumer.release();
   currentMask = 0;
   siriDownAt = 0;
   xQueueReset(buttonQueue);
+  xQueueReset(touchQueue);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -624,11 +933,17 @@ static void handleConfig() {
   if (server.hasArg("stale")) next.staleMs = constrain(server.arg("stale").toInt(), 0, 5000);
   if (server.hasArg("mins")) next.setupMinutes = constrain(server.arg("mins").toInt(), 0, 60);
   if (server.hasArg("siri")) next.siriSetup = server.arg("siri").toInt() != 0;
+  if (server.hasArg("wifiBoot")) next.wifiBoot = server.arg("wifiBoot").toInt() != 0;
+  if (server.hasArg("touchSwipe")) next.touchSwipe = server.arg("touchSwipe").toInt();
+  if (server.hasArg("swipeSens")) next.swipeSens = constrain(server.arg("swipeSens").toInt(), 1, 5);
+  if (server.hasArg("touchRing")) next.touchRing = server.arg("touchRing").toInt();
+  if (server.hasArg("ringSens")) next.ringSens = constrain(server.arg("ringSens").toInt(), 1, 5);
   sanitizeConfig(next);
 
   releaseEverything();       // keine Taste mit alter Belegung hängen lassen
   ledWrite(false, 0, 0, 0);  // alte LED ausschalten, bevor Pin oder Art wechseln
   cfg = next;
+  configureIdlePins();
   saveConfig(cfg);
   updateLed(true);
   Serial.println("[cfg] Einstellungen gespeichert");
@@ -640,6 +955,7 @@ static void handleDefaults() {
   releaseEverything();
   ledWrite(false, 0, 0, 0);
   cfg = defaultConfig();
+  configureIdlePins();
   saveConfig(cfg);
   updateLed(true);
   server.send(200, "text/plain", "ok");
@@ -650,6 +966,7 @@ static void startAccessPoint() {
   MDNS.end();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP_STA);  // Station-Anteil nur, um nach Netzen suchen zu können
+  WiFi.setSleep(true);
   WiFi.softAP(AP_SSID);
   wifiState = WIFI_ACCESS_POINT;
   apSince = millis();
@@ -672,6 +989,7 @@ static void joinWifi() {
   dns.stop();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(true);
   WiFi.setHostname(HOSTNAME);
   IPAddress address, netmask, gateway, dnsServer;
   if (address.fromString(ip) && netmask.fromString(mask)) {  // feste Adresse; Gateway und DNS sind optional
@@ -961,15 +1279,19 @@ void setup() {
 #ifdef CRASH_TEST  // nur zum Testen des Rollbacks: Firmware, die beim Start abstürzt
   abort();
 #endif
+  setCpuFrequencyMhz(80);  // Stromsparmodus: 80 MHz reichen für BLE + USB-HID + Setup-Webserver aus
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);  // Log nie blockieren lassen, falls ein Host den Port öffnet, aber nicht liest
   pinMode(BOOT_BUTTON, INPUT_PULLUP);
   cfg = loadConfig();
+  configureIdlePins();
   loadAuth();
   keyboard.begin();
   consumer.begin();
+  batteryHid.begin();
   USB.begin();
   buttonQueue = xQueueCreate(32, sizeof(ButtonEvent));
+  touchQueue = xQueueCreate(64, sizeof(TouchEvent));
   WiFi.persistent(false);  // Zugangsdaten verwaltet die Firmware selbst im NVS
   setupRoutes();
 
@@ -989,7 +1311,8 @@ void setup() {
   bool setupOnBoot = prefs.getBool("setupboot", false);
   if (setupOnBoot) prefs.remove("setupboot");
   prefs.end();
-  if (setupOnBoot || cfg.setupMinutes == 0) startSetup(false);  // 0 Minuten = WLAN dauerhaft an
+  if (setupOnBoot || cfg.wifiBoot) startSetup(false);
+  else WiFi.mode(WIFI_OFF);  // WLAN ab Werk aus, um Strom zu sparen
 }
 
 void loop() {
@@ -1037,6 +1360,10 @@ void loop() {
 
   ButtonEvent ev;
   while (xQueueReceive(buttonQueue, &ev, 0) == pdTRUE) applyMask(ev);
+  TouchEvent tev;
+  while (xQueueReceive(touchQueue, &tev, 0) == pdTRUE) processTouchEvent(tev);
   if (staleOpen && millis() - readyAt >= cfg.staleMs) flushStale();
+  serviceTaps();
+  serviceBatteryHid();
   delay(1);
 }

@@ -301,6 +301,17 @@
         <div class="savebar" data-keys="itv,stale"><button class="primary save" data-i18n="save"></button><button class="discard" data-i18n="discard"></button><span class="dirtynote"></span></div>
         <p class="hint" data-i18n="set.conn.hint"></p>
       </div>
+      <div class="card">
+        <h2 data-i18n="set.touch.title"></h2>
+        <div class="field"><span><span data-i18n="set.touch.swipe"></span><small data-i18n="set.touch.swipe.sub"></small></span>
+          <select id="touchSwipe"><option value="0" data-i18n="set.touch.swipe.off"></option><option value="1" data-i18n="set.touch.swipe.arrows"></option></select></div>
+        <div class="field touch-swipe"><span><span data-i18n="set.touch.swipesens"></span><small id="swipe-val"></small></span><input type="range" id="swipeSens" min="1" max="5"></div>
+        <div class="field"><span><span data-i18n="set.touch.ring"></span><small data-i18n="set.touch.ring.sub"></small></span>
+          <select id="touchRing"><option value="0" data-i18n="set.touch.ring.off"></option><option value="1" data-i18n="set.touch.ring.arrows"></option><option value="2" data-i18n="set.touch.ring.media"></option></select></div>
+        <div class="field touch-ring"><span><span data-i18n="set.touch.ringsens"></span><small id="ring-val"></small></span><input type="range" id="ringSens" min="1" max="5"></div>
+        <div class="savebar" data-keys="touchSwipe,swipeSens,touchRing,ringSens"><button class="primary save" data-i18n="save"></button><button class="discard" data-i18n="discard"></button><span class="dirtynote"></span></div>
+        <p class="hint" data-i18n="set.touch.hint"></p>
+      </div>
     </div>
     <h3 class="group" data-i18n="set.group.wifi"></h3>
     <div class="cards wide">
@@ -323,10 +334,12 @@
       </div>
       <div class="card">
         <h2 data-i18n="reach.title"></h2>
+        <div class="field"><span><span data-i18n="reach.boot"></span><small data-i18n="reach.boot.sub"></small></span>
+          <label class="check"><input type="checkbox" id="wifiBoot"> <span data-i18n="reach.boot.on"></span></label></div>
         <div class="field"><span><span data-i18n="reach.auto"></span><small data-i18n="reach.auto.sub"></small></span>
           <select id="mins"></select></div>
         <div class="field"><span data-i18n="reach.remote"></span><label class="check"><input type="checkbox" id="siri"> <span data-i18n="reach.siri"></span></label></div>
-        <div class="savebar" data-keys="mins,siri"><button class="primary save" data-i18n="save"></button><button class="discard" data-i18n="discard"></button><span class="dirtynote"></span></div>
+        <div class="savebar" data-keys="wifiBoot,mins,siri"><button class="primary save" data-i18n="save"></button><button class="discard" data-i18n="discard"></button><span class="dirtynote"></span></div>
         <p class="hint" data-i18n="reach.hint"></p>
         <div class="field" style="margin-top:14px"><span><span data-i18n="pw.label"></span><small id="pw-state"></small></span>
           <span class="pw"><input type="password" id="pagepw" maxlength="64" autocomplete="new-password"><button type="button" id="pwset" data-i18n="pw.set"></button></span></div>
@@ -476,7 +489,7 @@ all('.tabs button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
 window.onhashchange = () => showTab(location.hash.slice(1));
 
 // ---- Einstellungen: Entwurf, Speichern ----------------------------------------------------------
-const SETTINGS = ['ledType','ledPin','ledBri','ledInv','ledDark','itv','stale','mins','siri'];
+const SETTINGS = ['ledType','ledPin','ledBri','ledInv','ledDark','itv','stale','wifiBoot','mins','siri','touchSwipe','swipeSens','touchRing','ringSens'];
 const PROFILE_KEYS = ['active', 'profiles'];
 const cur = () => draft.profiles[draft.active];
 const dirty = () => differs(PROFILE_KEYS) || differs(SETTINGS);
@@ -500,17 +513,25 @@ function fillMinutes() {
 function renderConfig() {
   renderProfile(); renderKeys(); renderEditor();
   $('ledType').value = draft.ledType; $('ledPin').value = draft.ledPin; $('ledBri').value = draft.ledBri; $('ledInv').checked = !!draft.ledInv; $('ledDark').checked = !!draft.ledDark;
-  $('itv').value = draft.itv; $('stale').value = draft.stale; $('siri').checked = !!draft.siri;
+  $('itv').value = draft.itv; $('stale').value = draft.stale; $('wifiBoot').checked = !!draft.wifiBoot; $('siri').checked = !!draft.siri;
+  $('touchSwipe').value = draft.touchSwipe ?? 1; $('swipeSens').value = draft.swipeSens ?? 3;
+  $('touchRing').value = draft.touchRing ?? 1; $('ringSens').value = draft.ringSens ?? 3;
   fillMinutes();
-  syncLed(); syncDirty();
+  syncLed(); syncTouch(); syncDirty();
 }
 function syncLed() {
   const t = +$('ledType').value;
   all('.led-any').forEach(e => e.hidden = t === 0); all('.led-rgb').forEach(e => e.hidden = t !== 1); all('.led-gpio').forEach(e => e.hidden = t !== 2);
   $('bri-val').textContent = Math.round($('ledBri').value / 255 * 100) + ' %';
 }
-for (const [id, kind] of [['ledType','n'],['ledPin','n'],['ledBri','n'],['ledInv','c'],['ledDark','c'],['itv','n'],['stale','n'],['mins','n'],['siri','c']]) {
-  $(id).oninput = () => { draft[id] = kind === 'c' ? ($(id).checked ? 1 : 0) : +$(id).value; syncLed(); syncDirty(); };
+function syncTouch() {
+  all('.touch-swipe').forEach(e => e.hidden = +$('touchSwipe').value === 0);
+  all('.touch-ring').forEach(e => e.hidden = +$('touchRing').value === 0);
+  $('swipe-val').textContent = t('set.touch.level', {n: $('swipeSens').value});
+  $('ring-val').textContent = t('set.touch.level', {n: $('ringSens').value});
+}
+for (const [id, kind] of [['ledType','n'],['ledPin','n'],['ledBri','n'],['ledInv','c'],['ledDark','c'],['itv','n'],['stale','n'],['wifiBoot','c'],['mins','n'],['siri','c'],['touchSwipe','n'],['swipeSens','n'],['touchRing','n'],['ringSens','n']]) {
+  $(id).oninput = () => { draft[id] = kind === 'c' ? ($(id).checked ? 1 : 0) : +$(id).value; syncLed(); syncTouch(); syncDirty(); };
 }
 const clone = v => JSON.parse(JSON.stringify(v));
 // Speichert nur die genannten Einstellungen (ohne Angabe: alle). Alles andere geht so an den Dongle, wie es
